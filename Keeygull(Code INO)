@@ -1,0 +1,2216 @@
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <TFT_eSPI.h>
+#include <IRremote.hpp>
+
+const char* WIFI_SSID = "CpE Department";
+const char* WIFI_PASSWORD = "CpE_COMPUTERLAB2026";
+
+const char* SERVER_URL = "https://keygull.onrender.com";
+
+const char* CLASSROOM_ENDPOINT = "/api/classrooms";
+const char* BORROW_ENDPOINT = "/api/borrow";
+const char* RETURN_ENDPOINT = "/api/return";
+const char* TRANSACTION_ENDPOINT = "/api/transactions";
+const char* PRINT_REQUEST_ENDPOINT = "/api/print/request";
+
+#define TFT_SCLK 14
+#define TFT_MISO 12
+#define TFT_MOSI 13
+#define TFT_CS   32
+#define TFT_DC   33
+#define TFT_RST  22
+
+#define IR_PIN 34
+
+#define RFID_RX 18
+#define RFID_TX 19
+#define RFID_BAUD 9600
+
+const int relayPins[] = {25, 26};
+const int RELAY_COUNT = 2;
+
+const int RELAY_ON = LOW;
+const int RELAY_OFF = HIGH;
+
+const unsigned long UNLOCK_DURATION = 10000;
+
+#define BLACK       0x0000
+#define WHITE       0xFFFF
+#define RED         0xD926
+#define DARK_RED    0x98C4
+#define DARK_GRAY   0x2104
+#define GRAY        0x8410
+
+#define NAVY        BLACK
+#define CYAN        RED
+#define GREEN       WHITE
+#define YELLOW      RED
+
+TFT_eSPI tft = TFT_eSPI();
+
+#define IR_UP       0xB946FF00
+#define IR_RIGHT    0xBC43FF00
+#define IR_ASTERISK 0xBD42FF00
+#define IR_OK       0xBF40FF00
+#define IR_HASH     0xB54AFF00
+
+#define IR_0 0xAD52FF00
+#define IR_1 0xE916FF00
+#define IR_2 0xE619FF00
+#define IR_3 0xF20DFF00
+#define IR_4 0xF30CFF00
+#define IR_5 0xE718FF00
+#define IR_6 0xA15EFF00
+#define IR_7 0xF708FF00
+#define IR_8 0xE31CFF00
+#define IR_9 0xA55AFF00
+
+struct Classroom {
+  int id;
+  String name;
+  String availability;
+  String rfidUID;
+  int relay;
+};
+
+Classroom classrooms[15];
+
+int roomCount = 0;
+int selectedRoom = 0;
+
+#define MAX_TRANSACTIONS 50
+#define HISTORY_DISPLAY_COUNT 4
+
+struct Transaction {
+  int transactionID;
+  String institutionalID;
+  String roomNumber;
+  String building;
+  String borrowedAt;
+  String returnedAt;
+  String status;
+};
+
+Transaction transactions[MAX_TRANSACTIONS];
+
+int transactionCount = 0;
+int historyOffset = 0;
+
+String historyError = "";
+
+enum Screen {
+  HOME,
+  ID_ENTRY,
+  BORROW_SELECT,
+  RETURN_WAIT,
+  RESULT,
+  TRANSACTION_HISTORY
+};
+
+Screen currentScreen = HOME;
+
+int homeSelection = 0;
+
+String institutionalID = "";
+String resultMessage = "";
+
+bool resultSuccess = false;
+
+unsigned long resultTime = 0;
+
+bool unlockTimerRunning = false;
+
+int activeRelayPin = -1;
+int activeRelayNumber = -1;
+
+unsigned long unlockStartTime = 0;
+
+int lastDisplayedSecond = -1;
+
+bool printRequestInProgress = false;
+
+void connectWiFi();
+bool loadClassrooms();
+
+void drawHome();
+void drawIDEntry();
+void drawBorrowSelect();
+void drawReturnWait();
+void drawResult();
+
+bool loadTransactions();
+void drawTransactionHistory();
+String shortenText(String value, int maxLength);
+
+void requestTransactionPrint();
+
+void handleIR();
+void handleUnoRFID();
+void handleSolenoidTimer();
+
+void borrowKey();
+void returnKey(String uid);
+
+void initializeRelays();
+void lockAllSolenoids();
+void startUnlockTimer(int relayNumber);
+void lockSolenoid();
+
+int getRelayPin(int relayNumber);
+int findRelayByUID(String uid);
+
+void showResult(bool success, String message);
+
+char getDigit(uint32_t code);
+String readSerialLine();
+
+bool isAvailable(String status);
+bool refreshClassrooms();
+
+void setup() {
+
+  Serial.begin(115200);
+
+  initializeRelays();
+
+  Serial2.begin(
+    RFID_BAUD,
+    SERIAL_8N1,
+    RFID_RX,
+    RFID_TX
+  );
+
+  IrReceiver.begin(IR_PIN, DISABLE_LED_FEEDBACK);
+
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(NAVY);
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextColor(RED, BLACK);
+  tft.setTextSize(3);
+  tft.drawString("KEYGULL SYSTEM", 240, 75);
+
+  tft.setTextColor(WHITE, BLACK);
+  tft.setTextSize(2);
+  tft.drawString("Starting...", 240, 130);
+
+  tft.setTextDatum(TL_DATUM);
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("       KEYGULL ESP32");
+  Serial.println("       RENDER HTTPS SERVER");
+  Serial.println("================================");
+
+  Serial.println("COM + NO RELAY CONFIGURATION");
+  Serial.println("GPIO HIGH = LOCKED");
+  Serial.println("GPIO LOW  = UNLOCKED");
+
+  Serial.print("Server URL: ");
+  Serial.println(SERVER_URL);
+
+  connectWiFi();
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println();
+    Serial.println("Loading classrooms from Render...");
+
+    if (loadClassrooms()) {
+      Serial.println("Classrooms loaded successfully.");
+    } else {
+      Serial.println("Classroom loading failed.");
+    }
+
+  } else {
+
+    Serial.println("Cannot load classrooms: WiFi unavailable.");
+  }
+
+  drawHome();
+}
+
+void initializeRelays() {
+
+  for (int i = 0; i < RELAY_COUNT; i++) {
+
+    digitalWrite(relayPins[i], RELAY_OFF);
+    pinMode(relayPins[i], OUTPUT);
+    digitalWrite(relayPins[i], RELAY_OFF);
+  }
+
+  unlockTimerRunning = false;
+
+  activeRelayPin = -1;
+  activeRelayNumber = -1;
+
+  Serial.println("All relays initialized OFF.");
+  Serial.println("All solenoids should be LOCKED.");
+}
+
+void lockAllSolenoids() {
+
+  for (int i = 0; i < RELAY_COUNT; i++) {
+    digitalWrite(relayPins[i], RELAY_OFF);
+  }
+
+  unlockTimerRunning = false;
+
+  activeRelayPin = -1;
+  activeRelayNumber = -1;
+
+  lastDisplayedSecond = -1;
+
+  Serial.println("ALL SOLENOIDS LOCKED.");
+}
+
+void connectWiFi() {
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.print("Connecting to WiFi");
+
+  tft.fillScreen(BLACK);
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextColor(RED, BLACK);
+  tft.setTextSize(2);
+  tft.drawString("CONNECTING WIFI", 240, 125);
+
+  tft.setTextColor(WHITE, BLACK);
+  tft.setTextSize(1);
+  tft.drawString("Please wait...", 240, 165);
+
+  tft.setTextDatum(TL_DATUM);
+
+  unsigned long startTime = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - startTime < 20000) {
+
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("WiFi CONNECTED!");
+
+    Serial.print("ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+
+    Serial.print("Gateway: ");
+    Serial.println(WiFi.gatewayIP());
+
+  } else {
+
+    Serial.println("WIFI CONNECTION FAILED!");
+  }
+}
+
+bool isAvailable(String status) {
+
+  status.trim();
+  status.toLowerCase();
+
+  return status == "available";
+}
+
+bool loadClassrooms() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    Serial.println("ERROR: WiFi disconnected.");
+    return false;
+  }
+
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();
+
+  HTTPClient http;
+
+  String url =
+    String(SERVER_URL) + CLASSROOM_ENDPOINT;
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("GET CLASSROOMS");
+  Serial.println("================================");
+
+  Serial.print("Request URL: ");
+  Serial.println(url);
+
+  http.setTimeout(45000);
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+
+  if (!http.begin(secureClient, url)) {
+
+    Serial.println("ERROR: HTTPS begin failed.");
+    return false;
+  }
+
+  http.addHeader("Accept", "application/json");
+
+  int httpCode = http.GET();
+
+  Serial.print("HTTP STATUS: ");
+  Serial.println(httpCode);
+
+  if (httpCode != HTTP_CODE_OK) {
+
+    Serial.print("HTTP ERROR: ");
+    Serial.println(http.errorToString(httpCode));
+
+    if (httpCode > 0) {
+
+      Serial.println("SERVER RESPONSE:");
+      Serial.println(http.getString());
+    }
+
+    http.end();
+    return false;
+  }
+
+  String response = http.getString();
+
+  http.end();
+
+  Serial.println("RAW CLASSROOM RESPONSE:");
+  Serial.println(response);
+
+  if (response.length() == 0) {
+
+    Serial.println("ERROR: Empty server response.");
+    return false;
+  }
+
+  DynamicJsonDocument doc(8192);
+
+  DeserializationError error =
+    deserializeJson(doc, response);
+
+  if (error) {
+
+    Serial.print("JSON PARSING ERROR: ");
+    Serial.println(error.c_str());
+
+    return false;
+  }
+
+  JsonArray array;
+
+  if (doc.is<JsonArray>()) {
+
+    array = doc.as<JsonArray>();
+
+  } else if (doc["classrooms"].is<JsonArray>()) {
+
+    array = doc["classrooms"].as<JsonArray>();
+
+  } else if (doc["data"].is<JsonArray>()) {
+
+    array = doc["data"].as<JsonArray>();
+
+  } else if (doc["rooms"].is<JsonArray>()) {
+
+    array = doc["rooms"].as<JsonArray>();
+
+  } else {
+
+    Serial.println("ERROR: Unsupported JSON structure.");
+
+    Serial.println("Expected a JSON array or an object");
+    Serial.println("containing classrooms, data, or rooms.");
+
+    return false;
+  }
+
+  int newCount = 0;
+
+  for (JsonObject room : array) {
+
+    String roomName = room["room_number"] | "";
+
+    if (roomName != "ComLab 2" &&
+        roomName != "Electro Lab") {
+      continue;
+    }
+
+    if (newCount >= 15) {
+      break;
+    }
+
+    classrooms[newCount].id =
+      room["id"] | 0;
+
+    classrooms[newCount].name =
+      roomName;
+
+    classrooms[newCount].availability =
+      room["availability"] | "Unknown";
+
+    classrooms[newCount].rfidUID =
+      room["rfid_uid"] | "";
+
+    classrooms[newCount].relay =
+      room["relay"] | 0;
+
+    Serial.println("----------------------------");
+
+    Serial.print("ID: ");
+    Serial.println(classrooms[newCount].id);
+
+    Serial.print("ROOM: ");
+    Serial.println(classrooms[newCount].name);
+
+    Serial.print("STATUS: ");
+    Serial.println(classrooms[newCount].availability);
+
+    Serial.print("RFID: ");
+    Serial.println(classrooms[newCount].rfidUID);
+
+    Serial.print("RELAY: ");
+    Serial.println(classrooms[newCount].relay);
+
+    newCount++;
+  }
+
+  roomCount = newCount;
+
+  Serial.println("----------------------------");
+
+  Serial.print("TOTAL CLASSROOMS: ");
+  Serial.println(roomCount);
+
+  if (roomCount == 0) {
+
+    Serial.println("WARNING: API returned an empty list.");
+    return false;
+  }
+
+  if (selectedRoom >= roomCount) {
+    selectedRoom = 0;
+  }
+
+  return true;
+}
+
+bool refreshClassrooms() {
+
+  Serial.println("Refreshing classroom information...");
+
+  bool success = loadClassrooms();
+
+  if (success) {
+    Serial.println("Classroom information refreshed.");
+  } else {
+    Serial.println("Classroom refresh failed.");
+  }
+
+  return success;
+}
+
+bool loadTransactions() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    historyError = "WiFi disconnected!";
+    Serial.println(historyError);
+
+    return false;
+  }
+
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();
+
+  HTTPClient http;
+
+  String url =
+    String(SERVER_URL) + TRANSACTION_ENDPOINT;
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("GET TRANSACTION HISTORY");
+  Serial.println("================================");
+
+  Serial.print("Request URL: ");
+  Serial.println(url);
+
+  http.setTimeout(30000);
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+
+  if (!http.begin(secureClient, url)) {
+
+    historyError = "HTTPS connection failed!";
+
+    Serial.println(historyError);
+    return false;
+  }
+
+  http.addHeader("Accept", "application/json");
+
+  int httpCode = http.GET();
+
+  Serial.print("TRANSACTION HTTP STATUS: ");
+  Serial.println(httpCode);
+
+  if (httpCode != HTTP_CODE_OK) {
+
+    if (httpCode > 0) {
+
+      Serial.println("SERVER RESPONSE:");
+      Serial.println(http.getString());
+
+      historyError = "Server error: " + String(httpCode);
+
+    } else {
+
+      historyError = "Connection failed!";
+    }
+
+    http.end();
+    return false;
+  }
+
+  String response = http.getString();
+
+  http.end();
+
+  Serial.println("TRANSACTION RESPONSE:");
+  Serial.println(response);
+
+  if (response.length() == 0) {
+
+    historyError = "Empty server response!";
+    return false;
+  }
+
+  DynamicJsonDocument doc(32768);
+
+  DeserializationError error =
+    deserializeJson(doc, response);
+
+  if (error) {
+
+    Serial.print("TRANSACTION JSON ERROR: ");
+    Serial.println(error.c_str());
+
+    historyError = "JSON parsing failed!";
+    return false;
+  }
+
+  JsonArray array;
+
+  if (doc.is<JsonArray>()) {
+
+    array = doc.as<JsonArray>();
+
+  } else if (doc["transactions"].is<JsonArray>()) {
+
+    array = doc["transactions"].as<JsonArray>();
+
+  } else if (doc["data"].is<JsonArray>()) {
+
+    array = doc["data"].as<JsonArray>();
+
+  } else {
+
+    historyError = "Invalid transaction data!";
+
+    Serial.println(historyError);
+    return false;
+  }
+
+  transactionCount = 0;
+
+  for (JsonObject item : array) {
+
+    if (transactionCount >= MAX_TRANSACTIONS) {
+      break;
+    }
+
+    Transaction &entry = transactions[transactionCount];
+
+    entry.transactionID =
+      item["transaction_id"] | 0;
+
+    entry.institutionalID =
+      item["id_number"] | "";
+
+    entry.roomNumber =
+      item["room_number"] | "";
+
+    entry.building =
+      item["building"] | "";
+
+    entry.borrowedAt =
+      item["borrowed_at"] | "";
+
+    entry.returnedAt =
+      item["returned_at"] | "";
+
+    entry.status =
+      item["transaction_status"] | "Unknown";
+
+    Serial.println("----------------------------");
+
+    Serial.print("TRANSACTION ID: ");
+    Serial.println(entry.transactionID);
+
+    Serial.print("INSTITUTIONAL ID: ");
+    Serial.println(entry.institutionalID);
+
+    Serial.print("CLASSROOM: ");
+    Serial.println(entry.roomNumber);
+
+    Serial.print("STATUS: ");
+    Serial.println(entry.status);
+
+    Serial.print("BORROWED AT: ");
+    Serial.println(entry.borrowedAt);
+
+    Serial.print("RETURNED AT: ");
+    Serial.println(entry.returnedAt);
+
+    transactionCount++;
+  }
+
+  historyOffset = 0;
+  historyError = "";
+
+  Serial.println("----------------------------");
+
+  Serial.print("TOTAL TRANSACTIONS LOADED: ");
+  Serial.println(transactionCount);
+
+  return true;
+}
+
+void requestTransactionPrint() {
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("REQUESTING TRANSACTION PRINT");
+  Serial.println("================================");
+
+  if (printRequestInProgress) {
+
+    Serial.println("Print request already in progress.");
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    Serial.println("ERROR: WiFi disconnected.");
+
+    historyError = "WiFi disconnected!";
+    drawTransactionHistory();
+
+    return;
+  }
+
+  printRequestInProgress = true;
+
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();
+
+  HTTPClient http;
+
+  String url =
+    String(SERVER_URL) + PRINT_REQUEST_ENDPOINT;
+
+  Serial.print("PRINT REQUEST URL: ");
+  Serial.println(url);
+
+  http.setTimeout(30000);
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+
+  if (!http.begin(secureClient, url)) {
+
+    Serial.println("ERROR: Print HTTPS connection failed.");
+
+    printRequestInProgress = false;
+
+    historyError = "Print connection failed!";
+    drawTransactionHistory();
+
+    return;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "application/json");
+
+  int httpCode = http.POST("{}");
+
+  String response = http.getString();
+
+  Serial.print("PRINT HTTP STATUS: ");
+  Serial.println(httpCode);
+
+  Serial.println("PRINT RESPONSE:");
+  Serial.println(response);
+
+  http.end();
+
+  printRequestInProgress = false;
+
+  DynamicJsonDocument result(1024);
+
+  DeserializationError error =
+    deserializeJson(result, response);
+
+  if (httpCode >= 200 &&
+      httpCode < 300 &&
+      !error &&
+      (result["success"] | false)) {
+
+    Serial.println("PRINT REQUEST SENT SUCCESSFULLY!");
+
+    tft.fillRoundRect(
+      35, 110, 410, 100, 12, DARK_GRAY
+    );
+
+    tft.drawRoundRect(
+      35, 110, 410, 100, 12, RED
+    );
+
+    tft.setTextDatum(MC_DATUM);
+
+    tft.setTextColor(WHITE, DARK_GRAY);
+    tft.setTextSize(2);
+
+    tft.drawString(
+      "PRINT REQUEST SENT!",
+      240, 140
+    );
+
+    tft.setTextColor(RED, DARK_GRAY);
+    tft.setTextSize(1);
+
+    tft.drawString(
+      "Check laptop print page.",
+      240, 175
+    );
+
+    tft.setTextColor(GRAY, BLACK);
+    tft.setTextSize(1);
+
+    tft.drawString(
+      "Press ASTERISK to return.",
+      240, 240
+    );
+
+    tft.setTextDatum(TL_DATUM);
+
+  } else {
+
+    Serial.println("PRINT REQUEST FAILED!");
+
+    String errorMessage = "Print request failed!";
+
+    if (httpCode < 0) {
+      errorMessage = "Server connection failed!";
+    } else if (error) {
+      errorMessage = "Invalid server response!";
+    } else {
+      errorMessage =
+        result["message"] | "Print request failed!";
+    }
+
+    tft.fillRoundRect(
+      35, 110, 410, 100, 12, DARK_GRAY
+    );
+
+    tft.drawRoundRect(
+      35, 110, 410, 100, 12, RED
+    );
+
+    tft.setTextDatum(MC_DATUM);
+
+    tft.setTextColor(RED, DARK_GRAY);
+    tft.setTextSize(2);
+
+    tft.drawString(
+      "PRINT FAILED!",
+      240, 140
+    );
+
+    tft.setTextColor(WHITE, DARK_GRAY);
+    tft.setTextSize(1);
+
+    tft.drawString(
+      shortenText(errorMessage, 42),
+      240, 175
+    );
+
+    tft.setTextColor(GRAY, BLACK);
+
+    tft.drawString(
+      "Press ASTERISK to return.",
+      240, 240
+    );
+
+    tft.setTextDatum(TL_DATUM);
+
+    Serial.println(errorMessage);
+  }
+}
+
+String shortenText(String value, int maxLength) {
+
+  if (value.length() > maxLength) {
+
+    value = value.substring(0, maxLength - 3);
+    value += "...";
+  }
+
+  return value;
+}
+
+void drawTransactionHistory() {
+
+  tft.fillScreen(BLACK);
+
+  tft.fillRect(0, 0, 480, 7, RED);
+
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextColor(RED, BLACK);
+  tft.setTextSize(3);
+
+  tft.drawString("TRANSACTION HISTORY", 240, 29);
+
+  tft.setTextColor(GRAY, BLACK);
+  tft.setTextSize(1);
+
+  String countText =
+    "TOTAL RECORDS: " + String(transactionCount);
+
+  tft.drawString(countText, 240, 49);
+
+  if (historyError.length() > 0) {
+
+    tft.fillRoundRect(
+      30, 105, 420, 90, 12, DARK_GRAY
+    );
+
+    tft.drawRoundRect(
+      30, 105, 420, 90, 12, RED
+    );
+
+    tft.setTextColor(RED, DARK_GRAY);
+    tft.setTextSize(2);
+
+    tft.drawString(
+      historyError,
+      240, 135
+    );
+
+    tft.setTextColor(WHITE, DARK_GRAY);
+    tft.setTextSize(1);
+
+    tft.drawString(
+      "Press OK to try again.",
+      240, 165
+    );
+
+    tft.setTextColor(GRAY, BLACK);
+
+    tft.drawString(
+      "ASTERISK: BACK TO HOME",
+      240, 295
+    );
+
+    tft.setTextDatum(TL_DATUM);
+    return;
+  }
+
+  if (transactionCount == 0) {
+
+    tft.fillRoundRect(
+      30, 105, 420, 90, 12, DARK_GRAY
+    );
+
+    tft.drawRoundRect(
+      30, 105, 420, 90, 12, RED
+    );
+
+    tft.setTextColor(WHITE, DARK_GRAY);
+    tft.setTextSize(2);
+
+    tft.drawString(
+      "NO TRANSACTIONS FOUND",
+      240, 145
+    );
+
+    tft.setTextColor(GRAY, BLACK);
+    tft.setTextSize(1);
+
+    tft.drawString(
+      "Press OK to refresh.",
+      240, 175
+    );
+
+    tft.drawString(
+      "1: PRINT | ASTERISK: BACK",
+      240, 295
+    );
+
+    tft.setTextDatum(TL_DATUM);
+    return;
+  }
+
+  for (int i = 0; i < HISTORY_DISPLAY_COUNT; i++) {
+
+    int index = historyOffset + i;
+
+    if (index >= transactionCount) {
+      break;
+    }
+
+    Transaction &entry = transactions[index];
+
+    int y = 56 + (i * 58);
+
+    tft.fillRoundRect(
+      20, y, 440, 53, 8, DARK_GRAY
+    );
+
+    tft.drawRoundRect(
+      20, y, 440, 53, 8, RED
+    );
+
+    tft.setTextDatum(TL_DATUM);
+
+    tft.setTextColor(RED, DARK_GRAY);
+    tft.setTextSize(1);
+
+    String title =
+      "#" + String(entry.transactionID) +
+      " " + entry.roomNumber;
+
+    tft.drawString(
+      shortenText(title, 42),
+      29, y + 5
+    );
+
+    tft.setTextColor(WHITE, DARK_GRAY);
+
+    String details =
+      "ID: " + entry.institutionalID +
+      " | " + entry.status;
+
+    tft.drawString(
+      shortenText(details, 48),
+      29, y + 17
+    );
+
+    tft.setTextColor(GRAY, DARK_GRAY);
+
+    String borrowed =
+      "Borrowed: " + entry.borrowedAt;
+
+    tft.drawString(
+      shortenText(borrowed, 68),
+      29, y + 29
+    );
+
+    String returned = "Returned: ";
+
+    if (entry.returnedAt.length() > 0) {
+      returned += entry.returnedAt;
+    } else {
+      returned += "Not yet returned";
+    }
+
+    tft.drawString(
+      shortenText(returned, 68),
+      29, y + 41
+    );
+  }
+
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextColor(WHITE, BLACK);
+  tft.setTextSize(1);
+
+  String pageText =
+    "SHOWING " +
+    String(historyOffset + 1) +
+    "-" +
+    String(min(historyOffset + HISTORY_DISPLAY_COUNT,
+               transactionCount)) +
+    " OF " +
+    String(transactionCount);
+
+  tft.drawString(
+    pageText,
+    240, 288
+  );
+
+  // UPDATED CONTROL GUIDE WITH PRINT OPTION
+  tft.setTextColor(RED, BLACK);
+
+  tft.drawString(
+    "1: PRINT | OK: REFRESH | UP/RIGHT: PAGES",
+    240, 303
+  );
+
+  tft.setTextDatum(TL_DATUM);
+}
+
+// =============================================
+// RELAY PIN LOOKUP
+// =============================================
+
+int getRelayPin(int relayNumber) {
+
+  if (relayNumber == 2) {
+    return 25;
+  }
+
+  if (relayNumber == 3) {
+    return 26;
+  }
+
+  Serial.print("Relay number not mapped: ");
+  Serial.println(relayNumber);
+
+  return -1;
+}
+
+int findRelayByUID(String uid) {
+
+  uid.trim();
+  uid.toUpperCase();
+
+  for (int i = 0; i < roomCount; i++) {
+
+    String savedUID = classrooms[i].rfidUID;
+
+    savedUID.trim();
+    savedUID.toUpperCase();
+
+    if (savedUID == uid) {
+      return classrooms[i].relay;
+    }
+  }
+
+  return 0;
+}
+
+void startUnlockTimer(int relayNumber) {
+
+  int pin = getRelayPin(relayNumber);
+
+  if (pin == -1) {
+
+    Serial.println("ERROR: INVALID RELAY NUMBER!");
+
+    showResult(false, "Invalid relay number!");
+    return;
+  }
+
+  lockAllSolenoids();
+
+  activeRelayPin = pin;
+  activeRelayNumber = relayNumber;
+
+  digitalWrite(activeRelayPin, RELAY_ON);
+
+  unlockStartTime = millis();
+
+  unlockTimerRunning = true;
+  lastDisplayedSecond = -1;
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("SOLENOID UNLOCKED!");
+  Serial.print("ACTIVE RELAY: ");
+  Serial.println(activeRelayNumber);
+  Serial.println("10-SECOND TIMER STARTED");
+  Serial.println("================================");
+
+  if (currentScreen == RESULT) {
+    drawResult();
+  }
+}
+
+void lockSolenoid() {
+
+  if (activeRelayPin == -1) {
+    return;
+  }
+
+  digitalWrite(activeRelayPin, RELAY_OFF);
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("10 SECONDS FINISHED");
+  Serial.println("SOLENOID LOCKED!");
+  Serial.print("RELAY: ");
+  Serial.println(activeRelayNumber);
+  Serial.println("================================");
+
+  unlockTimerRunning = false;
+
+  activeRelayPin = -1;
+  activeRelayNumber = -1;
+
+  lastDisplayedSecond = -1;
+
+  resultTime = millis();
+
+  if (currentScreen == RESULT) {
+    drawResult();
+  }
+}
+
+void handleSolenoidTimer() {
+
+  if (!unlockTimerRunning) {
+    return;
+  }
+
+  unsigned long elapsed =
+    millis() - unlockStartTime;
+
+  if (elapsed >= UNLOCK_DURATION) {
+
+    lockSolenoid();
+    return;
+  }
+
+  int remaining = 10 - (elapsed / 1000);
+
+  if (remaining != lastDisplayedSecond) {
+
+    lastDisplayedSecond = remaining;
+
+    Serial.print("UNLOCK TIME: ");
+    Serial.print(remaining);
+    Serial.println(" seconds");
+
+    if (currentScreen == RESULT) {
+
+      tft.fillRoundRect(
+        30, 175, 420, 95, 15, DARK_RED
+      );
+
+      tft.setTextDatum(MC_DATUM);
+
+      tft.setTextColor(WHITE, DARK_RED);
+      tft.setTextSize(2);
+
+      tft.drawString(
+        "SOLENOID UNLOCKED",
+        240, 200
+      );
+
+      tft.setTextSize(3);
+
+      String countdown =
+        "LOCKING IN: " + String(remaining) + "s";
+
+      tft.drawString(countdown, 240, 240);
+
+      tft.setTextDatum(TL_DATUM);
+    }
+  }
+}
+
+// =============================================
+// MAIN LOOP
+// =============================================
+
+void loop() {
+
+  handleIR();
+
+  handleUnoRFID();
+
+  handleSolenoidTimer();
+
+  if (currentScreen == RESULT &&
+      !unlockTimerRunning &&
+      millis() - resultTime > 5000) {
+
+    currentScreen = HOME;
+    drawHome();
+  }
+
+  delay(5);
+}
+
+// =============================================
+// READ RFID MESSAGE FROM UNO
+// =============================================
+
+void handleUnoRFID() {
+
+  while (Serial2.available()) {
+
+    String message = readSerialLine();
+
+    if (message.length() == 0) {
+      continue;
+    }
+
+    Serial.print("UNO MESSAGE: ");
+    Serial.println(message);
+
+    if (message.startsWith("UID:")) {
+
+      String uid = message.substring(4);
+
+      uid.trim();
+      uid.toUpperCase();
+
+      Serial.print("RFID RECEIVED: ");
+      Serial.println(uid);
+
+      if (currentScreen == RETURN_WAIT) {
+
+        returnKey(uid);
+
+      } else {
+
+        Serial.println(
+          "RFID ignored: Select RETURN KEY first."
+        );
+      }
+    }
+  }
+}
+
+String readSerialLine() {
+
+  static String incoming = "";
+
+  while (Serial2.available()) {
+
+    char c = Serial2.read();
+
+    if (c == '\n') {
+
+      String completed = incoming;
+
+      incoming = "";
+
+      completed.trim();
+
+      return completed;
+    }
+
+    if (c != '\r' && incoming.length() < 100) {
+      incoming += c;
+    }
+  }
+
+  return "";
+}
+
+// =============================================
+// BORROW KEY
+// =============================================
+
+void borrowKey() {
+
+  if (institutionalID.length() != 7) {
+
+    showResult(false, "Enter 7-digit ID!");
+    return;
+  }
+
+  if (roomCount == 0) {
+
+    showResult(false, "No classrooms loaded!");
+    return;
+  }
+
+  if (selectedRoom < 0 ||
+      selectedRoom >= roomCount) {
+
+    showResult(false, "Invalid classroom!");
+    return;
+  }
+
+  if (!isAvailable(
+        classrooms[selectedRoom].availability)) {
+
+    showResult(false, "Key is not available!");
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    showResult(false, "WiFi disconnected!");
+    return;
+  }
+
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();
+
+  HTTPClient http;
+
+  String url =
+    String(SERVER_URL) + BORROW_ENDPOINT;
+
+  Serial.println();
+  Serial.println("BORROW REQUEST URL:");
+  Serial.println(url);
+
+  http.setTimeout(30000);
+
+  if (!http.begin(secureClient, url)) {
+
+    showResult(false, "HTTPS connection failed!");
+    return;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "application/json");
+
+  DynamicJsonDocument doc(256);
+
+  doc["id_number"] = institutionalID;
+  doc["classroom_id"] = classrooms[selectedRoom].id;
+
+  String body;
+  serializeJson(doc, body);
+
+  Serial.println("BORROW REQUEST:");
+  Serial.println(body);
+
+  int code = http.POST(body);
+
+  String response = http.getString();
+
+  Serial.print("Borrow HTTP code: ");
+  Serial.println(code);
+
+  Serial.println("BORROW RESPONSE:");
+  Serial.println(response);
+
+  http.end();
+
+  DynamicJsonDocument result(2048);
+
+  DeserializationError error =
+    deserializeJson(result, response);
+
+  if (code >= 200 && code < 300 &&
+      !error && (result["success"] | false)) {
+
+    String room = classrooms[selectedRoom].name;
+
+    int relayNumber =
+      result["relay"] | classrooms[selectedRoom].relay;
+
+    classrooms[selectedRoom].availability = "Borrowed";
+
+    institutionalID = "";
+
+    showResult(true, "Borrowed: " + room);
+
+    startUnlockTimer(relayNumber);
+
+  } else {
+
+    String message = "Borrow failed";
+
+    if (code < 0) {
+      message = "Server connection failed!";
+    } else if (error) {
+      message = "Invalid server response!";
+    } else {
+      message = result["message"] | "Borrow failed";
+    }
+
+    showResult(false, message);
+  }
+
+  refreshClassrooms();
+}
+
+// =============================================
+// RETURN KEY
+// =============================================
+
+void returnKey(String uid) {
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    showResult(false, "WiFi disconnected!");
+    return;
+  }
+
+  WiFiClientSecure secureClient;
+  secureClient.setInsecure();
+
+  HTTPClient http;
+
+  String url =
+    String(SERVER_URL) + RETURN_ENDPOINT;
+
+  Serial.println();
+  Serial.println("RETURN REQUEST URL:");
+  Serial.println(url);
+
+  http.setTimeout(30000);
+
+  if (!http.begin(secureClient, url)) {
+
+    showResult(false, "HTTPS connection failed!");
+    return;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "application/json");
+
+  DynamicJsonDocument doc(256);
+
+  doc["rfid_uid"] = uid;
+
+  String body;
+  serializeJson(doc, body);
+
+  Serial.println("RETURN REQUEST:");
+  Serial.println(body);
+
+  int code = http.POST(body);
+
+  String response = http.getString();
+
+  Serial.print("Return HTTP code: ");
+  Serial.println(code);
+
+  Serial.println("RETURN RESPONSE:");
+  Serial.println(response);
+
+  http.end();
+
+  DynamicJsonDocument result(2048);
+
+  DeserializationError error =
+    deserializeJson(result, response);
+
+  if (code >= 200 && code < 300 &&
+      !error && (result["success"] | false)) {
+
+    String room =
+      result["classroom"] | "Classroom";
+
+    int relayNumber = result["relay"] | 0;
+
+    if (relayNumber == 0) {
+      relayNumber = findRelayByUID(uid);
+    }
+
+    showResult(true, "Returned: " + room);
+
+    if (getRelayPin(relayNumber) != -1) {
+
+      startUnlockTimer(relayNumber);
+
+    } else {
+
+      Serial.println("ERROR: Could not identify return relay.");
+
+      showResult(
+        false,
+        "Return OK, relay not found!"
+      );
+    }
+
+  } else {
+
+    String message = "Return failed";
+
+    if (code < 0) {
+      message = "Server connection failed!";
+    } else if (error) {
+      message = "Invalid server response!";
+    } else {
+      message = result["message"] | "Return failed";
+    }
+
+    showResult(false, message);
+  }
+
+  refreshClassrooms();
+}
+
+// =============================================
+// IR DIGIT RECOGNITION
+// =============================================
+
+char getDigit(uint32_t code) {
+
+  switch (code) {
+
+    case IR_0: return '0';
+    case IR_1: return '1';
+    case IR_2: return '2';
+    case IR_3: return '3';
+    case IR_4: return '4';
+    case IR_5: return '5';
+    case IR_6: return '6';
+    case IR_7: return '7';
+    case IR_8: return '8';
+    case IR_9: return '9';
+
+    default: return '\0';
+  }
+}
+
+// =============================================
+// IR REMOTE HANDLING
+// =============================================
+
+void handleIR() {
+
+  if (!IrReceiver.decode()) {
+    return;
+  }
+
+  uint32_t code =
+    IrReceiver.decodedIRData.decodedRawData;
+
+  Serial.print("IR CODE: 0x");
+  Serial.println(code, HEX);
+
+  IrReceiver.resume();
+
+  char digit = getDigit(code);
+
+  // ===========================================
+  // HOME SCREEN CONTROLS
+  // ===========================================
+
+  if (currentScreen == HOME) {
+
+    if (code == IR_HASH) {
+
+      Serial.println("OPENING TRANSACTION HISTORY");
+
+      currentScreen = TRANSACTION_HISTORY;
+
+      historyOffset = 0;
+
+      loadTransactions();
+
+      drawTransactionHistory();
+
+      return;
+    }
+
+    if (code == IR_UP || code == IR_RIGHT) {
+
+      homeSelection = 1 - homeSelection;
+      drawHome();
+    }
+
+    else if (code == IR_OK) {
+
+      if (homeSelection == 0) {
+
+        institutionalID = "";
+
+        currentScreen = ID_ENTRY;
+        drawIDEntry();
+
+      } else {
+
+        currentScreen = RETURN_WAIT;
+        drawReturnWait();
+      }
+    }
+
+    return;
+  }
+
+  // ===========================================
+  // TRANSACTION HISTORY CONTROLS
+  // ===========================================
+
+  if (currentScreen == TRANSACTION_HISTORY) {
+
+    // NEW: NUMBER 1 SENDS PRINT REQUEST
+    if (code == IR_1) {
+
+      Serial.println("PRINT OPTION SELECTED");
+
+      requestTransactionPrint();
+
+    }
+
+    // OK: REFRESH FROM SERVER
+    else if (code == IR_OK) {
+
+      Serial.println("REFRESHING TRANSACTION HISTORY");
+
+      loadTransactions();
+
+      drawTransactionHistory();
+
+    }
+
+    // UP: OLDER TRANSACTIONS
+    else if (code == IR_UP) {
+
+      if (historyOffset + HISTORY_DISPLAY_COUNT <
+          transactionCount) {
+
+        historyOffset += HISTORY_DISPLAY_COUNT;
+
+        drawTransactionHistory();
+      }
+    }
+
+    // RIGHT: NEWER TRANSACTIONS
+    else if (code == IR_RIGHT) {
+
+      if (historyOffset >= HISTORY_DISPLAY_COUNT) {
+
+        historyOffset -= HISTORY_DISPLAY_COUNT;
+
+        drawTransactionHistory();
+
+      } else if (historyOffset > 0) {
+
+        historyOffset = 0;
+
+        drawTransactionHistory();
+      }
+    }
+
+    // ASTERISK: BACK TO HOME
+    else if (code == IR_ASTERISK) {
+
+      currentScreen = HOME;
+
+      drawHome();
+    }
+
+    return;
+  }
+
+  // ===========================================
+  // ID ENTRY SCREEN
+  // ===========================================
+
+  if (currentScreen == ID_ENTRY) {
+
+    if (digit != '\0' &&
+        institutionalID.length() < 7) {
+
+      institutionalID += digit;
+      drawIDEntry();
+    }
+
+    else if (code == IR_ASTERISK) {
+
+      if (institutionalID.length() > 0) {
+
+        institutionalID.remove(
+          institutionalID.length() - 1
+        );
+      }
+
+      drawIDEntry();
+    }
+
+    else if (code == IR_RIGHT || code == IR_OK) {
+
+      if (institutionalID.length() == 7) {
+
+        currentScreen = BORROW_SELECT;
+        selectedRoom = 0;
+
+        refreshClassrooms();
+
+        drawBorrowSelect();
+
+      } else {
+
+        showResult(false, "Enter complete ID!");
+      }
+    }
+
+    else if (code == IR_UP) {
+
+      institutionalID = "";
+      drawIDEntry();
+    }
+
+    return;
+  }
+
+  // ===========================================
+  // BORROW CLASSROOM SELECTION
+  // ===========================================
+
+  if (currentScreen == BORROW_SELECT) {
+
+    if (code == IR_UP) {
+
+      if (roomCount > 0) {
+
+        selectedRoom++;
+
+        if (selectedRoom >= roomCount) {
+          selectedRoom = 0;
+        }
+      }
+
+      drawBorrowSelect();
+    }
+
+    else if (code == IR_OK) {
+
+      borrowKey();
+    }
+
+    else if (code == IR_ASTERISK) {
+
+      currentScreen = ID_ENTRY;
+      drawIDEntry();
+    }
+
+    return;
+  }
+
+  // ===========================================
+  // RETURN SCREEN
+  // ===========================================
+
+  if (currentScreen == RETURN_WAIT) {
+
+    if (code == IR_ASTERISK) {
+
+      currentScreen = HOME;
+      drawHome();
+    }
+
+    return;
+  }
+
+  // ===========================================
+  // RESULT SCREEN
+  // ===========================================
+
+  if (currentScreen == RESULT) {
+
+    if (!unlockTimerRunning &&
+        (code == IR_OK || code == IR_ASTERISK)) {
+
+      currentScreen = HOME;
+      drawHome();
+    }
+  }
+}
+
+// =============================================
+// HOME SCREEN
+// =============================================
+
+void drawHome() {
+
+  tft.fillScreen(BLACK);
+
+  tft.fillRect(0, 0, 480, 7, RED);
+
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextColor(RED, BLACK);
+  tft.setTextSize(4);
+  tft.drawString("KEYGULL", 240, 43);
+
+  tft.setTextColor(WHITE, BLACK);
+  tft.setTextSize(2);
+  tft.drawString("SMART KEY MANAGEMENT", 240, 82);
+
+  tft.fillRoundRect(
+    35, 115, 410, 65, 15,
+    homeSelection == 0 ? RED : DARK_GRAY
+  );
+
+  tft.drawRoundRect(
+    35, 115, 410, 65, 15, RED
+  );
+
+  tft.setTextColor(
+    WHITE,
+    homeSelection == 0 ? RED : DARK_GRAY
+  );
+
+  tft.setTextSize(2);
+
+  tft.drawString(
+    homeSelection == 0 ? "> BORROW KEY" : "BORROW KEY",
+    240, 148
+  );
+
+  tft.fillRoundRect(
+    35, 195, 410, 65, 15,
+    homeSelection == 1 ? RED : DARK_GRAY
+  );
+
+  tft.drawRoundRect(
+    35, 195, 410, 65, 15, RED
+  );
+
+  tft.setTextColor(
+    WHITE,
+    homeSelection == 1 ? RED : DARK_GRAY
+  );
+
+  tft.setTextSize(2);
+
+  tft.drawString(
+    homeSelection == 1 ? "> RETURN KEY" : "RETURN KEY",
+    240, 228
+  );
+
+  tft.setTextColor(GRAY, BLACK);
+  tft.setTextSize(1);
+
+  tft.drawString(
+    "UP/RIGHT: SELECT     OK: CONFIRM",
+    240, 282
+  );
+
+  tft.setTextColor(RED, BLACK);
+
+  tft.drawString(
+    "# : TRANSACTION HISTORY",
+    240, 301
+  );
+
+  tft.setTextDatum(TL_DATUM);
+}
+
+// =============================================
+// ID ENTRY SCREEN
+// =============================================
+
+void drawIDEntry() {
+
+  tft.fillScreen(BLACK);
+
+  tft.fillRect(0, 0, 480, 7, RED);
+
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextColor(RED, BLACK);
+  tft.setTextSize(3);
+  tft.drawString("BORROW KEY", 240, 40);
+
+  tft.setTextColor(WHITE, BLACK);
+  tft.setTextSize(2);
+  tft.drawString("Enter Institutional ID:", 240, 100);
+
+  tft.fillRoundRect(
+    35, 130, 410, 75, 15, DARK_GRAY
+  );
+
+  tft.drawRoundRect(
+    35, 130, 410, 75, 15, RED
+  );
+
+  String masked = "";
+
+  for (int i = 0; i < institutionalID.length(); i++) {
+    masked += "*";
+  }
+
+  tft.setTextColor(RED, DARK_GRAY);
+  tft.setTextSize(4);
+  tft.drawString(masked, 240, 168);
+
+  tft.setTextColor(WHITE, BLACK);
+  tft.setTextSize(1);
+
+  tft.drawString(
+    "NUMBER KEYS: ENTER DIGITS",
+    240, 235
+  );
+
+  tft.drawString(
+    "RIGHT / OK: CONTINUE",
+    240, 255
+  );
+
+  tft.setTextColor(GRAY, BLACK);
+
+  tft.drawString(
+    "ASTERISK: DELETE | UP: CLEAR",
+    240, 280
+  );
+
+  tft.setTextDatum(TL_DATUM);
+}
+
+// =============================================
+// CLASSROOM SELECTION SCREEN
+// =============================================
+
+void drawBorrowSelect() {
+
+  tft.fillScreen(BLACK);
+
+  tft.fillRect(0, 0, 480, 7, RED);
+
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextColor(RED, BLACK);
+  tft.setTextSize(3);
+
+  tft.drawString("SELECT CLASSROOM", 240, 32);
+
+  if (roomCount == 0) {
+
+    tft.setTextColor(RED, BLACK);
+    tft.setTextSize(2);
+
+    tft.drawString(
+      "No classrooms loaded!",
+      240, 150
+    );
+
+    tft.setTextColor(WHITE, BLACK);
+    tft.setTextSize(1);
+
+    tft.drawString(
+      "Check WiFi and server connection.",
+      240, 185
+    );
+
+    tft.setTextDatum(TL_DATUM);
+    return;
+  }
+
+  int firstRoom = (selectedRoom / 3) * 3;
+
+  for (int i = firstRoom;
+       i < roomCount && i < firstRoom + 3;
+       i++) {
+
+    int y = 70 + (i - firstRoom) * 67;
+
+    tft.fillRoundRect(
+      30, y, 420, 57, 12, DARK_GRAY
+    );
+
+    tft.drawRoundRect(
+      30, y, 420, 57, 12,
+      i == selectedRoom ? RED : GRAY
+    );
+
+    tft.setTextColor(
+      i == selectedRoom ? RED : WHITE,
+      DARK_GRAY
+    );
+
+    tft.setTextSize(2);
+
+    tft.drawString(
+      i == selectedRoom ?
+      "> " + classrooms[i].name :
+      classrooms[i].name,
+      240, y + 17
+    );
+
+    tft.setTextColor(WHITE, DARK_GRAY);
+    tft.setTextSize(1);
+
+    String details =
+      "Status: " + classrooms[i].availability +
+      "  Relay: " + String(classrooms[i].relay);
+
+    tft.drawString(details, 240, y + 41);
+  }
+
+  tft.setTextColor(GRAY, BLACK);
+  tft.setTextSize(1);
+
+  tft.drawString(
+    "UP: NEXT ROOM | OK: BORROW",
+    240, 292
+  );
+
+  tft.setTextDatum(TL_DATUM);
+}
+
+// =============================================
+// RETURN SCREEN
+// =============================================
+
+void drawReturnWait() {
+
+  tft.fillScreen(BLACK);
+
+  tft.fillRect(0, 0, 480, 7, RED);
+
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextColor(RED, BLACK);
+  tft.setTextSize(3);
+
+  tft.drawString("RETURN KEY", 240, 45);
+
+  tft.fillRoundRect(
+    35, 100, 410, 115, 15, DARK_GRAY
+  );
+
+  tft.drawRoundRect(
+    35, 100, 410, 115, 15, RED
+  );
+
+  tft.setTextColor(WHITE, DARK_GRAY);
+  tft.setTextSize(2);
+
+  tft.drawString(
+    "Scan the classroom",
+    240, 140
+  );
+
+  tft.drawString(
+    "RFID card using RC522.",
+    240, 175
+  );
+
+  tft.fillRoundRect(
+    75, 230, 330, 42, 12, DARK_RED
+  );
+
+  tft.setTextColor(WHITE, DARK_RED);
+  tft.setTextSize(2);
+
+  tft.drawString(
+    "Waiting for RFID...",
+    240, 251
+  );
+
+  tft.setTextColor(GRAY, BLACK);
+  tft.setTextSize(1);
+
+  tft.drawString(
+    "ASTERISK: BACK TO HOME",
+    240, 295
+  );
+
+  tft.setTextDatum(TL_DATUM);
+}
+
+// =============================================
+// RESULT SCREEN
+// =============================================
+
+void showResult(bool success, String message) {
+
+  resultSuccess = success;
+  resultMessage = message;
+
+  currentScreen = RESULT;
+
+  resultTime = millis();
+
+  drawResult();
+}
+
+void drawResult() {
+
+  tft.fillScreen(BLACK);
+
+  tft.fillRect(0, 0, 480, 7, RED);
+
+  tft.setTextDatum(MC_DATUM);
+
+  tft.setTextSize(4);
+
+  tft.setTextColor(
+    resultSuccess ? WHITE : RED,
+    BLACK
+  );
+
+  tft.drawString(
+    resultSuccess ? "SUCCESS!" : "FAILED!",
+    240, 55
+  );
+
+  tft.fillRoundRect(
+    30, 100, 420, 55, 12, DARK_GRAY
+  );
+
+  tft.setTextColor(WHITE, DARK_GRAY);
+  tft.setTextSize(2);
+
+  tft.drawString(
+    resultMessage,
+    240, 127
+  );
+
+  if (unlockTimerRunning) {
+
+    int remaining =
+      10 - ((millis() - unlockStartTime) / 1000);
+
+    if (remaining < 0) {
+      remaining = 0;
+    }
+
+    tft.fillRoundRect(
+      30, 175, 420, 95, 15, DARK_RED
+    );
+
+    tft.setTextColor(WHITE, DARK_RED);
+    tft.setTextSize(2);
+
+    tft.drawString(
+      "SOLENOID UNLOCKED",
+      240, 200
+    );
+
+    tft.setTextSize(3);
+
+    String countdown =
+      "LOCKING IN: " + String(remaining) + "s";
+
+    tft.drawString(countdown, 240, 240);
+
+  } else if (resultSuccess) {
+
+    tft.fillRoundRect(
+      30, 190, 420, 65, 15, DARK_GRAY
+    );
+
+    tft.setTextColor(WHITE, DARK_GRAY);
+    tft.setTextSize(2);
+
+    tft.drawString(
+      "SOLENOID LOCKED",
+      240, 222
+    );
+  }
+
+  tft.setTextSize(1);
+  tft.setTextColor(GRAY, BLACK);
+
+  tft.drawString(
+    "OK: HOME",
+    240, 295
+  );
+
+  tft.setTextDatum(TL_DATUM);
+}
+
